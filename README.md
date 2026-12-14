@@ -1,265 +1,143 @@
 # actllm
 
-LLM-based 24-hour activity schedule generation conditioned on person-level attributes. Produces [caveat](https://github.com/big-ucl/caveat) compatible output for evaluation against the ActVAE model using [acteval](https://github.com/fredshone/acteval).
+Code for *How Much Travel Survey Data Is a Language Model Worth? Equivalent Sample Sizes for Common and
+Rare Activity Schedules*. The experiment is specified in [EXPERIMENTS.md](EXPERIMENTS.md) (v4); this
+README describes how the code implements it and every decision taken where the spec left a choice.
 
-## Latest results
+## Environments
 
-| Domain         | gemma4-2B-it (1) | qwen2.5-0.5B-it (1) | qwen2.5-0.5B-it (2) |
-|----------------|------------------|----------------------|----------------------|
-| creativity     | **0.0625**       | 0.490                | 0.210                |
-| feasibility    | 0.00294          | 0.0710               | **0.000**            |
-| participations | 1.29             | 0.282                | **0.184**            |
-| timing         | 0.228            | **0.148**            | 0.203                |
-| transitions    | 0.0373           | 0.0212               | **0.0160**           |
+| Env | Used for | Setup |
+|---|---|---|
+| `.venv` (main) | data, reference curves, B1, evaluation, figures, orchestration | `uv sync` |
+| `.venv-vllm` | vLLM generation and QLoRA fine-tuning (GPU) | `uv venv .venv-vllm --python 3.12 && VIRTUAL_ENV=.venv-vllm uv pip install vllm peft trl bitsandbytes datasets accelerate pandas pyarrow flash-linear-attention && VIRTUAL_ENV=.venv-vllm uv pip install -e . --no-deps` |
 
-(1) 3-shot nearest-neighbour  
-(2) 0-shot fine-tuned
+B1 runs in [composhed](../composhed)'s own environment (`uv run --project ~/Projects/composhed`);
+set `ACTLLM_COMPOSHED` to point elsewhere. NTS input is read from `~/Projects/foundata/output/nts`
+(`ACTLLM_NTS_DIR`).
 
-## Setup
-
-### Anthropic (default)
+## Workflow (EXPERIMENTS.md §10)
 
 ```bash
-uv sync --extra dev
-cp .env.example .env  # add your ANTHROPIC_API_KEY
+scripts/run_all.sh data         # data/processed: attributes, schedules, splits.parquet, data_report.json
+scripts/run_all.sh reference    # outputs/reference: R(n) curves overall and by group, + ORACLE sanity run
+scripts/run_all.sh b1           # B1-100k/10k/1k: tune on VAL, 3 seeds on TEST           (CPU)
+scripts/run_all.sh s4           # Q-S4-100k/10k/1k: QLoRA search on VAL, 3 seeds on TEST (GPU)
+scripts/run_all.sh prompting    # Q-S1, Q-S2, Q-S3 × 3 seeds                             (GPU)
+scripts/run_all.sh temperature  # T-* appendix runs                                      (GPU)
+scripts/run_all.sh evaluate     # outputs/eval/*.csv and outputs/paper/ figures + tables
 ```
 
-```
-ANTHROPIC_API_KEY=sk-ant-...
-```
-
-`actllm` always loads `.env` automatically.
-
-### Local model (GPU)
-
-Requires a CUDA-capable GPU. Installs `transformers` and `accelerate` alongside the base dependencies:
+`MODEL=Qwen/Qwen3.5-4B scripts/run_all.sh prompting` swaps the model. Single steps:
 
 ```bash
-uv sync --extra local
+.venv-vllm/bin/python scripts/generate.py --run-id Q-S1 --strategy s1 --model Qwen/Qwen3.5-2B --seed 0 --limit 100
+uv run python scripts/evaluate.py --runs Q-S1,B1-100k
+uv run pytest -q
 ```
 
-Supported models and their configs:
+Every run writes `outputs/runs/<run-id>/seed<k>/schedules.parquet` (+ `meta.json`, and for LLMs
+`attempts.parquet` and `failures.jsonl`). The evaluator picks up anything in that layout.
 
-| Model | Config | Size | Notes |
-|-------|--------|------|-------|
-| `google/gemma-4-E2B-it` | `configs/gemma.yaml` | ~4 GB | Multimodal; zero-shot default |
-| `Qwen/Qwen2.5-0.5B-Instruct` | `configs/qwen.yaml` | ~1 GB | Lightweight; 3-shot nearest default |
+## Layout
 
-Models are downloaded from HuggingFace on first use. No API key needed.
+| Module | Spec | Content |
+|---|---|---|
+| `actllm/config.py` | — | every frozen constant (sizes, grids, bins, relaxation order) |
+| `actllm/data.py` | §2 | load NTS, derive attributes, shift to a 04:00 day, household-grouped splits |
+| `actllm/matching.py` | §7.3.1, §4 S2 | attribute matching with ordered relaxation (vectorised) |
+| `actllm/eval/features.py` | §7.1 | features as categorical distributions with [0,1] ground costs |
+| `actllm/eval/metrics.py` | §7.2 | greedy 50% head/tail split; EMD within head/tail; tail mass ratio; off-support |
+| `actllm/eval/reference.py` | §3.4, §7.3 | R(n) curves, overall and within person groups |
+| `actllm/eval/neq.py` | §7.3, §7.7 | isotonic curve, n_eq interpolation, bootstrap, seed pooling, contrasts |
+| `actllm/eval/groups.py` | §7.4, §7.5 | person groups, behaviours, escort share, departure profiles |
+| `actllm/llm/` | §4, §6 | prompts, JSON format + validity, vLLM engine, generation with redraw |
+| `actllm/baseline/composhed.py` | §3.1, §8 | B1 wrapper around composhed's ActivitySim-aligned model |
+| `actllm/tuning.py` | §5 | matched 10-trial budget, shared VAL objective |
 
-## Generate schedules
+## Decisions and deviations from EXPERIMENTS.md
 
-```bash
-# Preview prompt without API calls
-uv run python scripts/generate.py \
-  --input data/nts_attributes_2023.csv \
-  --output outputs/run.jsonl \
-  --dry-run
+**Data (§2)**
+- Unit is the **person-day** (`pid`); each diary day counts as a person. Years are taken most recent
+  first until the pool covers TRAIN+VAL+TEST: **2024 and 2023** (201,840 days).
+- Splits are drawn **by household** so no household (hence no person) is in two splits. TEST's
+  10,000 days come from 676 households, so TEST is clustered; R(n) and the bootstrap treat days as
+  independent.
+- **K = 8** activities: home, work, education, shop, escort, leisure, visit, other (what the data has).
+- Day is **04:00 → 04:00**: the 00:00–04:00 part of the diary moves to the end. 310 days (0.15%) where
+  the person is not at home at 04:00 are dropped, so every real day starts and ends at home, and
+  generated days must too (§6.3).
+- Travel is implicit: a trip is a change of activity.
+- Attributes: standard age bands from exact age; employment (full-time / part-time / retired / student /
+  unemployed / not in work or education); income quintile; household type (single vs 2+ adults ×
+  children under 16) and youngest child under 5 (from exact ages within the household); car access;
+  day of week; area (urban / suburban / rural). No adult-carer variable exists in this data.
+- Survey weights are not used.
 
-# Generate 100 schedules
-uv run python scripts/generate.py \
-  --input data/nts_attributes_2023.csv \
-  --output outputs/run.jsonl \
-  --n-samples 100
-```
+**Matching (§7.3 step 1, S2)**: exact match on all attributes, relaxing area → income → household →
+gender (spec), then car → day (to weekday/Sat/Sun) → day type → employment → age.
 
-`--output` always produces two files: the JSONL at the given path and an NTS-compatible CSV at the same path with a `.csv` extension (e.g. `outputs/run.csv`). Output is streamed as it is generated — safe to interrupt.
+**Metrics (§7.1–7.2)**
+- Features: participation = (activity, episode count 0/1/2/3+) for each non-home activity; start times
+  and durations = (activity, 15-min bin); trips = episodes − 1 (capped at 12); sequence = the whole
+  activity string.
+- Ground costs: |bin difference| scaled to [0,1] within an activity, 1 across activities; sequences are
+  nominal (EMD = total variation). So EMDs lie in [0,1] and average across features.
+- Head/tail EMD: both distributions restricted to the head (tail) categories and renormalised. If the
+  model puts no mass in the tail, tail EMD = 1.
+- The tuning objective (§5) is the mean whole-distribution EMD (`emd_all`), not a tail metric.
 
-### Running with a local model
+**n_eq (§7.3)**
+- Reference curves are fitted with a **non-increasing isotonic regression** (PAVA) instead of only
+  dropping small n. Within groups the curves flatten from about 5–10k (the synthetic sample is only
+  as big as the group), and sampling noise then makes them rise. A model whose EMD lands on a
+  flat stretch gets the smallest n of that stretch (conservative). Pooled n are logged in
+  `outputs/reference/monotonicity.json`.
+- Seeds are pooled by averaging EMDs on the same bootstrap resamples, then interpolating.
+- Bootstrap: 1,000 resamples for all persons, 200 within groups (cost), the same indices for every run
+  (paired contrasts). For contrasts, n_eq beyond the grid is clipped to [100, 100k].
+- **Calibration check:** `ORACLE-val10k` (real VAL schedules matched to TEST, i.e. 10k real people)
+  scores n_eq ≈ 7.6k head, 18k tail.
 
-```bash
-# Gemma 4 E2B
-uv run python scripts/generate.py \
-  --config configs/gemma.yaml \
-  --input data/nts_attributes_2023.csv \
-  --output outputs/gemma_run.jsonl \
-  --n-samples 100
+**Generation (§6)**
+- Model: **Qwen3.5-2B** (instruct, thinking off) via vLLM; Qwen3.5-4B is the "larger if not too slow"
+  candidate. No Claude runs for now.
+- **Guided decoding** (JSON schema with activity enum and 5-minute `HH:MM` pattern) is on by default
+  (`--no-guided` turns it off). Contiguity, the 04:00 bounds and home anchoring are still checked, and
+  failures are redrawn up to 5 times.
+  Guided output is compact JSON (no whitespace); few-shot examples and fine-tuning targets use the
+  same compact form.
+- Few-shot examples and fine-tuning targets are rounded to 5 minutes to match the output format.
+- Consecutive episodes of the same activity are kept, not merged: the NTS data has them too (~10.6k
+  in the processed set), and participation counts episodes.
+- S3 responses cut off by the token limit keep their complete schedules; the cut-off one counts as a
+  `truncated` rejection.
+- S3: profiles are persons with identical prompt attributes; ⌈c/50⌉ responses per profile, keep c
+  valid at random. Most TEST profiles have c = 1, so S3 costs about 50× S1 in output tokens.
+- S4: QLoRA (4-bit NF4, all linear layers, alpha = 2·rank), completion-only loss, S1 prompt.
+  The search samples rank, lr, epochs and dropout from the §4 ranges; each trial generates 2,000 VAL
+  persons. vLLM serves the adapter directly (no merge needed). `flash-linear-attention` is required
+  for usable training speed on Qwen3.5's linear-attention layers (2.5 → 7.3 samples/s on an A5000);
+  bf16 LoRA is no faster than QLoRA.
 
-# Qwen 2.5 0.5B
-uv run python scripts/generate.py \
-  --config configs/qwen.yaml \
-  --input data/nts_attributes_2023.csv \
-  --output outputs/qwen_run.jsonl \
-  --n-samples 100
-```
+**Smoke tests (Qwen3.5-2B, 100 TEST persons, A5000)**
 
-The first run downloads the model weights. Subsequent runs load from the HuggingFace cache. Inference is sequential (`concurrency: 1`) — expect slower throughput than the Anthropic API but no per-token cost.
+| Strategy | Valid | Rejection rate | Output tokens | Wall time |
+|---|---|---|---|---|
+| S1 | 99 | 46% | 32k | 22 s |
+| S2 | 100 | 29% | 22k* | 30 s* |
+| S3 | 100 | 82% | 1.32M | 644 s |
+| S4 (adapter after 8 steps on 1k) | 100 | 17% | 12k | 14 s |
 
-### Inspecting prompts
+\* S2 was measured before the switch to compact JSON. Projected for 10k persons per seed: S1/S2/S4
+about 40 min, S3 about 18 h.
 
-```bash
-# Print the prompt for the first record without calling the API
-uv run python scripts/generate.py \
-  --input data/nts_attributes_2023.csv \
-  --output outputs/run.jsonl \
-  --dry-run
-
-# Log full prompts during a live run
-uv run python scripts/generate.py \
-  --input data/nts_attributes_2023.csv \
-  --output outputs/run.jsonl \
-  --n-samples 5 \
-  --debug
-```
-
-`--debug` prints every system and user prompt to stderr before each API call, including retry attempts.
-
-## Prompt modes
-
-| Mode | Description |
-|------|-------------|
-| `zero_shot` | No examples; JSON-only output |
-| `few_shot` | N real NTS examples prepended; selection strategy configurable |
-| `cot_zero_shot` | Model reasons in `<reasoning>` block then outputs JSON in `<schedule>` block |
-| `cot_few_shot` | CoT + few-shot examples |
-
-Configure via `configs/default.yaml` or any ablation config:
-
-```yaml
-prompt:
-  mode: few_shot            # zero_shot | few_shot | cot_zero_shot | cot_few_shot
-  n_examples: 3
-  example_selection: nearest_neighbour   # random | stratified | nearest_neighbour
-  few_shot_pool: data/few_shot/pool.jsonl
-```
-
-## Fine-tuning
-
-QLoRA fine-tuning on the curated schedule pool. Supported models:
-
-| Model | VRAM | Training time |
-|-------|------|---------------|
-| `google/gemma-4-E2B-it` | ≥24 GB | ~3 h (RTX A5000) |
-| `Qwen/Qwen2.5-0.5B-Instruct` | ≥8 GB | ~30 min (RTX A5000) |
-
-```bash
-uv sync --extra finetune
-```
-
-**1. Prepare training data**
-
-Joins `activities.csv` and `attributes_binned.csv` from the NTS 2023 output, converts minute-offset start times to HH:MM, and writes `train.jsonl` and `val.jsonl` using the model's chat template (stratified 90/10 split, ~56K persons).
-
-```bash
-# Gemma
-uv run python scripts/prepare_finetune_data.py \
-  --model google/gemma-4-E2B-it \
-  --output-dir data/finetune/gemma
-
-# Qwen
-uv run python scripts/prepare_finetune_data.py \
-  --model Qwen/Qwen2.5-0.5B-Instruct \
-  --output-dir data/finetune/qwen
-```
-
-Pass `--verify` to print token count statistics before committing to training. Override the default NTS paths if your data lives elsewhere:
-
-```bash
-uv run python scripts/prepare_finetune_data.py \
-  --activities ~/Data/foundata/out/nts/2023/activities.csv \
-  --attributes ~/Data/foundata/out/nts/2023/attributes_binned.csv \
-  --model Qwen/Qwen2.5-0.5B-Instruct \
-  --output-dir data/finetune/qwen
-```
-
-**2. Train**
-
-Runs QLoRA (4-bit NF4 base + LoRA rank-16 adapters on attention layers) for 3 epochs with gradient checkpointing. Adapters are saved to `outputs/finetune/<model>/adapter/`.
-
-```bash
-# Gemma
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True uv run python scripts/finetune.py \
-  --model google/gemma-4-E2B-it \
-  --data-dir data/finetune/gemma
-
-# Qwen
-uv run python scripts/finetune.py \
-  --model Qwen/Qwen2.5-0.5B-Instruct \
-  --data-dir data/finetune/qwen
-```
-
-Key options: `--epochs` (default 3), `--lr` (default 2e-4), `--rank` (default 16).
-
-**3. Generate with the fine-tuned model**
-
-```bash
-# Gemma fine-tuned
-uv run python scripts/generate.py \
-  --config configs/gemma_finetuned.yaml \
-  --input ~/Data/foundata/out/nts/2023/attributes_binned.csv \
-  --output outputs/gemma_finetuned_run.jsonl \
-  --n-samples 100
-
-# Qwen fine-tuned
-uv run python scripts/generate.py \
-  --config configs/qwen_finetuned.yaml \
-  --input ~/Data/foundata/out/nts/2023/attributes_binned.csv \
-  --output outputs/finetune/Qwen2.5-0.5B-Instruct-actllm/qwen_finetuned_run.jsonl \
-  --n-samples 100
-```
-
-Both configs use zero-shot prompting — fine-tuning subsumes few-shot examples.
-
-## Few-shot pool
-
-The pool (`data/few_shot/pool.jsonl`) contains 58 real NTS schedules sampled across 15 strata (5 age bands × 3 work statuses). To regenerate:
-
-```bash
-# Preview strata analysis without writing
-uv run python scripts/curate_few_shot.py --dry-run
-
-# Write the pool
-uv run python scripts/curate_few_shot.py
-```
-
-Key options: `--per-stratum` (default 4), `--seed`, `--output`.
-
-## Ablation study
-
-```bash
-# Print rendered prompts for each config (no API calls)
-uv run python scripts/run_ablations.py \
-  --input data/nts_attributes_2023.csv \
-  --n-samples 5 \
-  --dry-run
-
-# Run all 8 configs on 500 schedules each
-uv run python scripts/run_ablations.py \
-  --input data/nts_attributes_2023.csv \
-  --n-samples 500
-```
-
-Results are written to `outputs/ablations/<config>/schedules.jsonl` and `schedules.csv` per config, plus a summary at `outputs/ablations/summary.csv`.
-
-| Config | Description |
-|--------|-------------|
-| `zero_shot` | Baseline — no examples, temperature 0.8 |
-| `few_shot_random` | N randomly selected examples |
-| `few_shot_stratified` | N examples matched on attributes |
-| `few_shot_nearest` | N examples based on closeness to attributes |
-| `cot_zero_shot` | Chain-of-thought reasoning, no examples |
-| `cot_few_shot` | CoT + stratified examples |
-| `high_temp` | temperature=1.1 — diversity test |
-| `low_temp` | temperature=0.3 — fidelity test |
-
-## Configuration
-
-```yaml
-model:
-  provider: anthropic       # anthropic | local
-  name: claude-sonnet-4-6   # model name or HuggingFace model ID
-  temperature: 0.7
-  max_tokens: 1024
-  max_retries: 2
-
-concurrency: 5  # parallel API calls; set to 1 for local inference
-batch_size: 128
-```
-
-The `local` provider loads any HuggingFace text-generation model onto the GPU. Set `adapter_path` to load a LoRA adapter on top of the base model (see Fine-tuning above).
+**B1 (§3.1, §8)**: composhed's ActivitySim-aligned variant, trained on each TRAIN_n subset (composhed's
+own attributes and midnight format), output shifted to the 04:00 day. The matched 10-trial search is
+over composhed's options: time resolution {15, 30, 60} × segmentation × consistency × independent
+timing (defaults are trial 0). At 60-min resolution composhed emits zero-length stops (~11% of
+episodes at n = 1k); the share is logged per run.
 
 ## Tests
 
-```bash
-uv run python -m pytest tests/ -v
-```
+`uv run pytest -q` covers the 04:00 shift, matching, JSON validity, metrics, n_eq interpolation and the
+generation loops (with a fake engine).

@@ -1,142 +1,96 @@
-"""CLI for batch schedule generation from NTS attribute data."""
+"""Generate one schedule per person with an open model via vLLM (EXPERIMENTS.md §3.2, §6).
+
+Run with the vLLM environment:
+    .venv-vllm/bin/python scripts/generate.py --run-id Q-S1 --strategy s1 --model Qwen/Qwen3.5-2B --seed 0
+
+Writes outputs/runs/<run-id>/seed<seed>/{schedules.parquet, attempts.parquet, failures.jsonl, meta.json}.
+"""
 
 from __future__ import annotations
 
-import logging
-from pathlib import Path
+import argparse
+import datetime as dt
+import json
+import time
 
 import pandas as pd
-import typer
-from dotenv import load_dotenv
 
-load_dotenv()
-
-app = typer.Typer(help="Generate activity schedules using an LLM.")
-
-
-def _setup_logging(verbose: bool, debug_prompts: bool) -> None:
-    level = logging.DEBUG if verbose else logging.WARNING
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s %(levelname)s %(name)s — %(message)s",
-        datefmt="%H:%M:%S",
-    )
-    if debug_prompts:
-        pl = logging.getLogger("actllm.prompts")
-        pl.setLevel(logging.DEBUG)
-        handler = logging.StreamHandler()
-        handler.setFormatter(logging.Formatter("%(message)s"))
-        pl.addHandler(handler)
-        pl.propagate = False
+from actllm import config as C
+from actllm.data import load_processed, subset
+from actllm.llm.engine import Engine, EngineConfig
+from actllm.llm.run import FewShotPool, GenSettings, generate_batch, generate_per_person
 
 
-@app.command()
-def main(
-    input: Path = typer.Option(..., "--input", "-i", help="Path to nts_attributes CSV"),
-    output: Path = typer.Option(
-        ..., "--output", "-o", help="Output JSONL path (CSV written alongside)"
-    ),
-    config: Path = typer.Option(
-        Path("configs/default.yaml"), "--config", "-c", help="Pipeline config YAML"
-    ),
-    n_samples: int = typer.Option(
-        None, "--n-samples", "-n", help="Number of schedules to generate"
-    ),
-    dry_run: bool = typer.Option(
-        False, "--dry-run", help="Print prompt only, no API call"
-    ),
-    debug_prompts: bool = typer.Option(
-        False, "--debug", help="Log full prompts and responses to stderr"
-    ),
-    verbose: bool = typer.Option(False, "--verbose", "-v"),
-) -> None:
-    _setup_logging(verbose, debug_prompts)
-    logger = logging.getLogger(__name__)
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--strategy", choices=["s1", "s2", "s3", "s4"], required=True)
+    p.add_argument("--model", required=True)
+    p.add_argument("--adapter", default=None, help="LoRA adapter directory (s4)")
+    p.add_argument("--split", default="test", choices=["test", "val"])
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--temperature", type=float, default=1.0)
+    p.add_argument("--top-p", type=float, default=1.0)
+    p.add_argument("--no-guided", action="store_true", help="plain sampling, parse and reject")
+    p.add_argument("--k", type=int, default=10)
+    p.add_argument("--batch-n", type=int, default=50)
+    p.add_argument("--limit", type=int, default=None, help="first N persons only (smoke tests)")
+    p.add_argument("--out-dir", default=None)
+    p.add_argument("--gpu-mem", type=float, default=0.85)
+    p.add_argument("--max-model-len", type=int, default=None)
+    a = p.parse_args()
 
-    if not input.exists():
-        typer.echo(f"Error: input file not found: {input}", err=True)
-        raise typer.Exit(1)
-    if not config.exists():
-        typer.echo(f"Error: config file not found: {config}", err=True)
-        raise typer.Exit(1)
+    attrs, sched, splits = load_processed()
+    query, _ = subset(attrs, sched, splits, a.split)
+    if a.limit:
+        query = query.sample(n=min(a.limit, len(query)), random_state=0).sort_index()
+    out = C.RUNS_DIR / a.run_id / f"seed{a.seed}" if a.out_dir is None else C.ROOT / a.out_dir
+    out.mkdir(parents=True, exist_ok=True)
 
-    import yaml
-
-    with open(config) as f:
-        cfg = yaml.safe_load(f)
-
-    df = pd.read_csv(input)
-    if n_samples is not None:
-        if n_samples < len(df):
-            logger.info("Sampling %d records from %d total", n_samples, len(df))
-            sample = df.sample(n=min(n_samples, len(df)), random_state=42)
-        else:
-            logger.info(
-                "Requested n_samples=%d exceeds total records (%d), using all",
-                n_samples,
-                len(df),
-            )
-            sample = df
+    s = GenSettings(strategy=a.strategy, seed=a.seed, temperature=a.temperature, top_p=a.top_p,
+                    guided=not a.no_guided, k=a.k, batch_n=a.batch_n, adapter=a.adapter)
+    max_len = a.max_model_len or (16384 if a.strategy == "s3" else 8192)
+    engine = Engine(EngineConfig(model=a.model, seed=a.seed, enable_lora=a.strategy == "s4" and a.adapter is not None,
+                                 gpu_memory_utilization=a.gpu_mem, max_model_len=max_len))
+    t0 = time.time()
+    if a.strategy == "s3":
+        res = generate_batch(engine, query, s)
     else:
-        logger.info("Using all %d records from input", len(df))
-        sample = df
-    records = sample.to_dict(orient="records")
+        pool = None
+        if a.strategy == "s2":
+            tra, trs = subset(attrs, sched, splits, "train")
+            pool = FewShotPool(tra, trs)
+        res = generate_per_person(engine, query, s, pool)
+    wall = time.time() - t0
 
-    if dry_run:
-        from actllm.prompt.builder import PromptBuilder
-        from actllm.prompt.few_shot import FewShotSelector
+    res.schedules.to_parquet(out / "schedules.parquet", index=False)
+    res.attempts.to_parquet(out / "attempts.parquet", index=False)
+    with open(out / "failures.jsonl", "w") as f:
+        f.writelines(json.dumps(r) + "\n" for r in res.failures)
+    att = res.attempts
+    meta = {
+        "run_id": a.run_id, "args": vars(a), "settings": s.__dict__, "date": dt.datetime.now().isoformat(),
+        "n_persons": len(query), "n_valid": int(res.schedules.pid.nunique()) if len(res.schedules) else 0,
+        "n_missing": len(res.missing), "missing_pids": [int(x) for x in res.missing],
+        "rejection_rate": float((att.reason != "ok").mean()) if len(att) else None,
+        "reasons": att.reason.value_counts().to_dict() if len(att) else {},
+        "wall_seconds": wall, "usage": engine.usage.__dict__,
+        "gpu": _gpu_name(),
+    }
+    (out / "meta.json").write_text(json.dumps(meta, indent=1, default=str))
+    print(json.dumps({k: meta[k] for k in ["n_persons", "n_valid", "n_missing", "rejection_rate", "reasons",
+                                            "wall_seconds"]}, indent=1))
 
-        prompt_cfg = cfg.get("prompt", {})
-        mode = prompt_cfg.get("mode", "zero_shot")
-        n_examples = prompt_cfg.get("n_examples", 0)
-        few_shot_selector = None
-        if mode in ("few_shot", "cot_few_shot") and n_examples > 0:
-            pool_path = Path(
-                prompt_cfg.get("few_shot_pool", "data/few_shot/pool.jsonl")
-            )
-            few_shot_selector = FewShotSelector(pool_path)
-        builder = PromptBuilder(
-            cfg["attributes"]["fields"],
-            mode=mode,
-            few_shot_selector=few_shot_selector,
-            n_examples=n_examples,
-            example_selection=prompt_cfg.get("example_selection", "stratified"),
-        )
-        attrs = {field: records[0].get(field) for field in cfg["attributes"]["fields"]}
-        typer.echo("=== SYSTEM PROMPT ===")
-        typer.echo(builder.system_prompt)
-        typer.echo("\n=== USER PROMPT ===")
-        typer.echo(builder.build(attrs))
-        return
 
-    output.parent.mkdir(parents=True, exist_ok=True)
-    csv_path = output.with_suffix(".csv")
+def _gpu_name() -> str:
+    try:
+        import torch
 
-    from actllm.pipeline import ScheduleGenerator
-
-    generator = ScheduleGenerator(config)
-
-    # save records for reproducibility
-    records_path = output.parent / "sampled_attributes.csv"
-    sample.to_csv(records_path, index=False)
-    typer.echo(f"Sampled attributes written to {records_path}")
-
-    logger.info("Generating %d schedules → %s", len(records), output)
-    stats = generator.generate_batch(records, output, csv_path=csv_path)
-
-    typer.echo("\n=== Generation Summary ===")
-    typer.echo(f"Total:              {stats['total']}")
-    typer.echo(f"Valid:              {stats['n_valid']} ({stats['validity_rate']:.1%})")
-    typer.echo(f"Invalid:            {stats['n_invalid']}")
-    typer.echo(f"Parse failures:     {stats['parse_failures']}")
-    typer.echo(f"Parse success rate: {stats['parse_success_rate']:.1%}")
-    if stats["violation_counts"]:
-        typer.echo("Violation breakdown:")
-        for k, v in sorted(stats["violation_counts"].items()):
-            typer.echo(f"  {k}: {v}")
-    typer.echo(f"\nOutput written to: {output}")
-    typer.echo(f"CSV written to:    {csv_path}")
+        return torch.cuda.get_device_name(0)
+    except Exception:  # noqa: BLE001
+        return "unknown"
 
 
 if __name__ == "__main__":
-    app()
+    pd.options.mode.copy_on_write = True
+    main()

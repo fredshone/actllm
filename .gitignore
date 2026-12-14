@@ -16,3 +16,6 @@ wheels/
 # data
 inputs
 outputs
+.venv-vllm
+data/finetune
+data/processed

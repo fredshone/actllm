@@ -16,6 +16,8 @@ dependencies = [
     "torch>=2.4.0",
     "pytest>=9.0.3",
     "transformers>=5.8.0",
+    "acteval>=0.6.0",
+    "matplotlib>=3.11.2",
 ]
 
 [project.optional-dependencies]
