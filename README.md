@@ -43,7 +43,7 @@ Every run writes `outputs/runs/<run-id>/seed<k>/schedules.parquet` (+ `meta.json
 | Module | Spec | Content |
 |---|---|---|
 | `actllm/config.py` | — | every frozen constant (sizes, grids, bins, relaxation order) |
-| `actllm/data.py` | §2 | load NTS, derive attributes, shift to a 04:00 day, household-grouped splits |
+| `actllm/data.py` | §2 | load NTS, derive attributes, day re-based to `DAY_START` (midnight), household-grouped splits |
 | `actllm/matching.py` | §7.3.1, §4 S2 | attribute matching with ordered relaxation (vectorised) |
 | `actllm/eval/features.py` | §7.1 | features as categorical distributions with [0,1] ground costs |
 | `actllm/eval/metrics.py` | §7.2 | greedy 50% head/tail split; EMD within head/tail; tail mass ratio; off-support |
@@ -60,12 +60,14 @@ Every run writes `outputs/runs/<run-id>/seed<k>/schedules.parquet` (+ `meta.json
 - Unit is the **person-day** (`pid`); each diary day counts as a person. Years are taken most recent
   first until the pool covers TRAIN+VAL+TEST: **2024 and 2023** (201,840 days).
 - Splits are drawn **by household** so no household (hence no person) is in two splits. TEST's
-  10,000 days come from 676 households, so TEST is clustered; R(n) and the bootstrap treat days as
+  10,000 days come from 674 households, so TEST is clustered; R(n) and the bootstrap treat days as
   independent.
 - **K = 8** activities: home, work, education, shop, escort, leisure, visit, other (what the data has).
-- Day is **04:00 → 04:00**: the 00:00–04:00 part of the diary moves to the end. 310 days (0.15%) where
-  the person is not at home at 04:00 are dropped, so every real day starts and ends at home, and
-  generated days must too (§6.3).
+- Day is **00:00 → 24:00**, the NTS diary day (`DAY_START = 0`). Every one of the 201,840 source days
+  starts and ends at home, so none are dropped, and generated days must too (§6.3). In JSON the last
+  episode ends at `"24:00"` (`"00:00"` is also accepted). An earlier 04:00 → 04:00 version (which
+  dropped 310 days not at home at 04:00) is archived in `outputs/archive_day0400/`; setting
+  `DAY_START = 240` restores it.
 - Travel is implicit: a trip is a change of activity.
 - Attributes: standard age bands from exact age; employment (full-time / part-time / retired / student /
   unemployed / not in work or education); income quintile; household type (single vs 2+ adults ×
@@ -102,7 +104,7 @@ gender (spec), then car → day (to weekday/Sat/Sun) → day type → employment
 - Model: **Qwen3.5-2B** (instruct, thinking off) via vLLM; Qwen3.5-4B is the "larger if not too slow"
   candidate. No Claude runs for now.
 - **Guided decoding** (JSON schema with activity enum and 5-minute `HH:MM` pattern) is on by default
-  (`--no-guided` turns it off). Contiguity, the 04:00 bounds and home anchoring are still checked, and
+  (`--no-guided` turns it off). Contiguity, the 00:00/24:00 bounds and home anchoring are still checked, and
   failures are redrawn up to 5 times.
   Guided output is compact JSON (no whitespace); few-shot examples and fine-tuning targets use the
   same compact form.
@@ -132,12 +134,12 @@ gender (spec), then car → day (to weekday/Sat/Sun) → day type → employment
 about 40 min, S3 about 18 h.
 
 **B1 (§3.1, §8)**: composhed's ActivitySim-aligned variant, trained on each TRAIN_n subset (composhed's
-own attributes and midnight format), output shifted to the 04:00 day. The matched 10-trial search is
+own attributes and midnight format), so no conversion of days is needed. The matched 10-trial search is
 over composhed's options: time resolution {15, 30, 60} × segmentation × consistency × independent
 timing (defaults are trial 0). At 60-min resolution composhed emits zero-length stops (~11% of
 episodes at n = 1k); the share is logged per run.
 
 ## Tests
 
-`uv run pytest -q` covers the 04:00 shift, matching, JSON validity, metrics, n_eq interpolation and the
+`uv run pytest -q` covers the day-start shift, matching, JSON validity, metrics, n_eq interpolation and the
 generation loops (with a fake engine).

@@ -1,4 +1,4 @@
-"""Load NTS person-days, derive conditioning attributes, shift to a 04:00 day, and split.
+"""Load NTS person-days, derive conditioning attributes, re-base to the DAY_START day, and split.
 
 The unit is the person-day (``pid``); each diary day is treated as a person.
 Splits are drawn by household (``hid``) so no household is in two splits.
@@ -173,7 +173,7 @@ def prepare(out_dir=C.DATA_DIR) -> dict:
     report = {
         "years": years,
         "person_days_in_years": n0,
-        "dropped_not_home_anchored_at_0400": int(n0 - len(attrs)),
+        "dropped_not_home_anchored": int(n0 - len(attrs)),
         "split_counts": splits.split.value_counts().to_dict(),
         "train_n_counts": {c: int(splits[c].sum()) for c in splits.columns if c.startswith("in_train")},
         "households_by_split": attrs.merge(splits, on="pid").groupby("split").hid.nunique().to_dict(),

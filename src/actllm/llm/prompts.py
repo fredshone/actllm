@@ -8,14 +8,18 @@ from __future__ import annotations
 import pandas as pd
 
 from actllm import config as C
+from actllm.llm.format import to_clock
+
+T0, T1 = to_clock(0), to_clock(C.DAY_LEN)  # "00:00", "24:00"
+DAY_SPAN = "midnight to midnight" if C.DAY_START == 0 else f"{T0} to {T0} the next morning"
 
 SYSTEM = (
     "You generate realistic one-day activity schedules for residents of Great Britain, as they would be "
     "recorded in the National Travel Survey travel diary. Respond with JSON only."
 )
 
-TASK = """\
-A schedule lists what a person is doing over one day, from 04:00 to 04:00 the next morning, as a sequence of \
+TASK = f"""\
+A schedule lists what a person is doing over one day, from {DAY_SPAN}, as a sequence of \
 activity episodes. Travel between activities is not recorded.
 
 Activities (use these exact names):
@@ -29,20 +33,20 @@ Activities (use these exact names):
 - other: anything else, e.g. medical appointments
 
 Rules:
-- The first episode starts at "04:00" and the last ends at "04:00".
+- The first episode starts at "{T0}" and the last ends at "{T1}".
 - Each episode starts when the previous one ends.
 - The day starts and ends at home.
 - Times are 24-hour "HH:MM", rounded to 5 minutes.
 - Many people stay at home all day; then the schedule is a single home episode."""
 
-FORMAT_ONE = """\
+FORMAT_ONE = f"""\
 Respond with JSON in this form:
-{"episodes": [{"act": "home", "start": "04:00", "end": "08:15"}, {"act": "work", "start": "08:15", \
-"end": "17:30"}, {"act": "home", "start": "17:30", "end": "04:00"}]}"""
+{{"episodes": [{{"act": "home", "start": "{T0}", "end": "08:15"}}, {{"act": "work", "start": "08:15", \
+"end": "17:30"}}, {{"act": "home", "start": "17:30", "end": "{T1}"}}]}}"""
 
-FORMAT_BATCH = """\
-Respond with JSON in this form, with exactly {n} schedules:
-{{"schedules": [{{"episodes": [{{"act": "home", "start": "04:00", "end": "04:00"}}]}}, {{"episodes": [...]}}, ...]}}"""
+FORMAT_BATCH = f"""\
+Respond with JSON in this form, with exactly {{n}} schedules:
+{{{{"schedules": [{{{{"episodes": [{{{{"act": "home", "start": "{T0}", "end": "{T1}"}}}}]}}}}, {{{{"episodes": [...]}}}}, ...]}}}}"""
 
 
 def _hh(row) -> str:

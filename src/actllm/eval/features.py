@@ -90,7 +90,7 @@ class Population:
 
 
 def build_population(sched: pd.DataFrame, vocab: SeqVocab, pids: np.ndarray | None = None) -> Population:
-    """Feature codes from a schedule table (pid, seq, act, start, end; minutes from 04:00)."""
+    """Feature codes from a schedule table (pid, seq, act, start, end; minutes from DAY_START)."""
     s = sched.sort_values(["pid", "seq"], kind="stable")
     if pids is None:
         pids = s.pid.unique()
@@ -111,7 +111,7 @@ def build_population(sched: pd.DataFrame, vocab: SeqVocab, pids: np.ndarray | No
     part = np.minimum(cnt[:, 1:], MAX_COUNT)
     codes["participation"] = (np.repeat(np.arange(n), len(C.NON_HOME)),
                               (np.arange(len(C.NON_HOME))[None, :] * (MAX_COUNT + 1) + part).ravel())
-    # Start times: every episode except the first (always 04:00).
+    # Start times: every episode except the first (always at DAY_START).
     m = seq > 0
     codes["start"] = (owner[m], act[m] * N_TBIN + np.minimum(start[m] // C.TIME_BIN, N_TBIN - 1))
     codes["duration"] = (owner, act * N_TBIN + np.minimum(dur // C.TIME_BIN, N_TBIN - 1))

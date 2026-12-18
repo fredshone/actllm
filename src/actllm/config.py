@@ -26,8 +26,8 @@ N_TEST = 10_000
 TRAIN_SIZES = [1_000, 10_000, 100_000]
 SPLIT_SEED = 0
 
-# Day runs 04:00 -> 04:00. Minutes are measured from DAY_START.
-DAY_START = 240
+# Day runs 00:00 -> 24:00 (the NTS diary day). Minutes are measured from DAY_START.
+DAY_START = 0
 DAY_LEN = 1440
 
 ACTS = ["home", "work", "education", "shop", "escort", "leisure", "visit", "other"]

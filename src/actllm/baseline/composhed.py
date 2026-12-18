@@ -2,7 +2,7 @@
 
 composhed lives in its own project and environment; this module writes its inputs
 (foundata format, midnight-based), calls its CLIs, and converts the output to the
-04:00 day used here.
+DAY_START day used here.
 """
 
 from __future__ import annotations
@@ -65,7 +65,7 @@ def train(train_pids, out_dir: Path, seed: int, options: dict) -> Path:
 
 
 def generate(models: Path, query_pids, out_dir: Path, seed: int) -> tuple[pd.DataFrame, dict]:
-    """Generate for ``query_pids``; returns (04:00-based schedules, composhed generation report)."""
+    """Generate for ``query_pids``; returns (DAY_START-based schedules, composhed generation report)."""
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     ap, _ = write_inputs(query_pids, out_dir, "query", False)
@@ -80,5 +80,5 @@ def generate(models: Path, query_pids, out_dir: Path, seed: int) -> tuple[pd.Dat
     shifted = shift_schedules(raw)
     rep = json.loads(report.read_text()) if report.exists() else {}
     anchored = home_anchored(shifted)
-    rep["not_home_anchored_at_0400"] = int((~anchored).sum())
+    rep["not_home_anchored"] = int((~anchored).sum())
     return shifted, rep

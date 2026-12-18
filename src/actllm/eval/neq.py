@@ -165,6 +165,11 @@ class Curves:
             return np.nan
         return float(self.floor.loc[(group, feature), f"{metric}_floor"])
 
+    def mean_at_max(self, group: str, feature: str, metric: str) -> float:
+        """Reference mean of ``metric`` at the largest n (e.g. the bias real samples show)."""
+        d = self.s.loc[(group, feature)].sort_values("n")
+        return float(d[f"{metric}_mean"].iloc[-1])
+
     def range_at(self, n: float, group: str, feature: str, metric: str) -> tuple[float, float]:
         """Reference 2.5–97.5% range of ``metric`` at the grid n nearest (in log n) to ``n``."""
         d = self.s.loc[(group, feature)].sort_values("n")
@@ -250,6 +255,11 @@ def add_neq(point: pd.DataFrame, draws: dict, curves: Curves) -> tuple[pd.DataFr
         bl.append(a)
         bh.append(b)
     out["ref_common_delta_lo"], out["ref_common_delta_hi"] = bl, bh
+    # Bias relative to real data: the common part is chosen on TEST, so even real samples show a
+    # (negative) Δcommon; subtract the reference mean at the largest n so 0 = as biased as real data.
+    mid = np.array([curves.mean_at_max(r.group, r.feature, "common_delta") for _, r in out.iterrows()])
+    out["bias"] = out.common_delta - mid
+    out["ref_bias_lo"], out["ref_bias_hi"] = out.ref_common_delta_lo - mid, out.ref_common_delta_hi - mid
     if draws:
         for g in out.group.unique():
             d = draws.get((g, "common_delta"))
@@ -257,6 +267,8 @@ def add_neq(point: pd.DataFrame, draws: dict, curves: Curves) -> tuple[pd.DataFr
                 lo, hi = np.quantile(d, [0.025, 0.975])
                 sel = (out.group == g) & (out.feature == "mean")
                 out.loc[sel, "common_delta_lo"], out.loc[sel, "common_delta_hi"] = lo, hi
+                m0 = curves.mean_at_max(g, "mean", "common_delta")
+                out.loc[sel, "bias_lo"], out.loc[sel, "bias_hi"] = lo - m0, hi - m0
     for m in METRICS:
         k = m.split("_")[1]
         cols = {c: [] for c in ["neq", "neq_lo", "neq_hi", "excess", "excess_lo", "excess_hi", "ratio", "ratio_lo",
@@ -274,6 +286,9 @@ def add_neq(point: pd.DataFrame, draws: dict, curves: Curves) -> tuple[pd.DataFr
                     cols[f"{c}_lo"].append(np.nan)
                     cols[f"{c}_hi"].append(np.nan)
                 continue
+            # Bias-correct the bootstrap: resampling TEST duplicates persons, which adds noise and
+            # inflates every draw's EMD; near the floor that shift alone would move n_eq a lot.
+            d = d - (d.mean() - r[m])
             nd = np.array([curves.neq(x, g, "mean", m) for x in d])
             neq_draws[(g, m)] = nd
             for c, arr in [("neq", nd), ("excess", np.array([curves.excess(x, g, "mean", m) for x in d])),

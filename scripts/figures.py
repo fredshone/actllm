@@ -16,6 +16,7 @@ import pandas as pd
 import typer
 
 from actllm import config as C
+from actllm.names import display
 
 INK, INK2, GRID = "#191919", "#666666", "#e6e6e6"
 FAMILY = {  # categorical slots 1..8, fixed order
@@ -185,10 +186,9 @@ def table1(t1: pd.DataFrame) -> None:
     pp = lambda x: f"{100 * x:+.1f}"
     r2 = lambda x: f"{x:.2f}"
     out = pd.DataFrame({
-        "Run": t1.run,
-        "Bias: Δ common (pp) [95% CI]": _ci(t1, "common_delta", pp),
-        "R(100k) Δ range (pp)": [f"{pp(a)} to {pp(b)}" for a, b in zip(t1.ref_common_delta_lo,
-                                                                         t1.ref_common_delta_hi)],
+        "Run": t1.run.map(display),
+        "Bias (pp, vs real samples) [95% CI]": _ci(t1, "bias", pp),
+        "Real-sample range (pp)": [f"{pp(a)} to {pp(b)}" for a, b in zip(t1.ref_bias_lo, t1.ref_bias_hi)],
         "n_eq all": _ci(t1, "neq_all"),
         "n_eq common": _ci(t1, "neq_head"),
         "n_eq rare": _ci(t1, "neq_tail"),

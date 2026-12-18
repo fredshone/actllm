@@ -25,16 +25,22 @@ def sched(rows):
 
 def test_shift_moves_early_hours_and_merges_home_seam():
     s = sched([(1, "home", 0, 480), (1, "work", 480, 1020), (1, "home", 1020, 1440)])
-    out = shift_schedules(s)
+    out = shift_schedules(s, offset=240)
     assert out[["act", "start", "end"]].values.tolist() == [["home", 0, 240], ["work", 240, 780],
                                                              ["home", 780, 1440]]
 
 
 def test_shift_night_worker_is_not_home_anchored():
     s = sched([(1, "home", 0, 120), (1, "work", 120, 360), (1, "home", 360, 1440)])
-    out = shift_schedules(s)
+    out = shift_schedules(s, offset=240)
     assert out.start.min() == 0 and out.end.max() == 1440
     assert not home_anchored(out).iloc[0]
+
+
+def test_shift_at_midnight_is_identity():
+    s = sched([(1, "home", 0, 480), (1, "work", 480, 1020), (1, "home", 1020, 1440)])
+    out = shift_schedules(s, offset=0)
+    assert out[["act", "start", "end"]].values.tolist() == s[["act", "start", "end"]].values.tolist()
 
 
 def attrs_frame(n, rng):
@@ -82,17 +88,17 @@ def test_matcher_sample_k_distinct():
 def test_json_round_trip_and_validity():
     eps = [("home", 0, 255), ("work", 255, 840), ("home", 840, 1440)]
     text = episodes_to_json(eps)
-    assert json.loads(text)["episodes"][0]["start"] == "04:00"
+    assert json.loads(text)["episodes"][0]["start"] == "00:00"
     assert parse_one(text) == (eps, "ok")
 
 
 @pytest.mark.parametrize("eps,reason", [
-    ([{"act": "home", "start": "04:00", "end": "09:00"}, {"act": "work", "start": "09:30", "end": "04:00"}],
+    ([{"act": "home", "start": "00:00", "end": "09:00"}, {"act": "work", "start": "09:30", "end": "24:00"}],
      "not_contiguous"),
-    ([{"act": "work", "start": "04:00", "end": "04:00"}], "not_home_start"),
-    ([{"act": "home", "start": "05:00", "end": "04:00"}], "not_start_0400"),
-    ([{"act": "gym", "start": "04:00", "end": "04:00"}], "bad_activity"),
-    ([{"act": "home", "start": "04:00", "end": "25:00"}], "bad_time"),
+    ([{"act": "work", "start": "00:00", "end": "24:00"}], "not_home_start"),
+    ([{"act": "home", "start": "05:00", "end": "24:00"}], "not_day_start"),
+    ([{"act": "gym", "start": "00:00", "end": "24:00"}], "bad_activity"),
+    ([{"act": "home", "start": "00:00", "end": "25:00"}], "bad_time"),
 ])
 def test_invalid_reasons(eps, reason):
     assert parse_one(json.dumps({"episodes": eps}))[1] == reason
@@ -100,10 +106,10 @@ def test_invalid_reasons(eps, reason):
 
 def test_parse_error_and_batch():
     assert parse_one("not json")[1] == "parse_error"
-    good = {"episodes": [{"act": "home", "start": "04:00", "end": "04:00"}]}
-    bad = {"episodes": [{"act": "home", "start": "04:00", "end": "05:00"}]}
+    good = {"episodes": [{"act": "home", "start": "00:00", "end": "24:00"}]}
+    bad = {"episodes": [{"act": "home", "start": "00:00", "end": "05:00"}]}
     valid, reasons = parse_batch(json.dumps({"schedules": [good, bad]}))
-    assert len(valid) == 1 and reasons == ["ok", "not_end_0400"]
+    assert len(valid) == 1 and reasons == ["ok", "not_day_end"]
 
 
 def test_round_episodes_merges_vanishing():
@@ -212,8 +218,8 @@ def test_batch_keeps_c_per_profile():
 def test_parse_batch_salvages_truncated():
     from actllm.llm.format import parse_batch
 
-    day = '{"episodes":[{"act":"home","start":"04:00","end":"08:00"},{"act":"work","start":"08:00","end":"17:00"},' \
-          '{"act":"home","start":"17:00","end":"04:00"}]}'
+    day = '{"episodes":[{"act":"home","start":"00:00","end":"08:00"},{"act":"work","start":"08:00","end":"17:00"},' \
+          '{"act":"home","start":"17:00","end":"24:00"}]}'
     text = '{"schedules":[' + day + ',' + day + ',{"episodes":[{"act":"home","sta'
     valid, reasons = parse_batch(text)
     assert len(valid) == 2
@@ -227,7 +233,7 @@ def test_power_floor_fit_and_neq():
 
     ns = np.array([100, 500, 1000, 5000, 10000, 50000, 100000], float)
     y = 0.02 + 0.5 * ns ** -0.5
-    fl, a, b = fit_power_floor(ns, y)
+    fl, _a, b = fit_power_floor(ns, y)
     assert abs(fl - 0.02) < 1e-3 and abs(b - 0.5) < 0.05
     s = pd.DataFrame({"group": "all", "feature": "mean", "n": ns, "emd_all_mean": y})
     cv = Curves(s)

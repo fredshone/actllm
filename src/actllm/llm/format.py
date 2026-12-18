@@ -1,7 +1,7 @@
 """Schedule <-> JSON text, and validity checks with failure reasons (EXPERIMENTS.md §6.1, §6.3).
 
-JSON times are clock times "HH:MM". The day runs 04:00 -> 04:00 next day, so the
-first episode starts at "04:00" and the last ends at "04:00".
+JSON times are clock times "HH:MM". The day runs from DAY_START to DAY_START next day (00:00 -> 24:00
+by default, where the final end is written "24:00"; "00:00" is also accepted there).
 """
 
 from __future__ import annotations
@@ -13,16 +13,20 @@ import pandas as pd
 
 from actllm import config as C
 
-TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+TIME_RE = re.compile(r"^(([01]\d|2[0-3]):[0-5]\d|24:00)$")
 
 
 def to_clock(m: int) -> str:
+    if C.DAY_START == 0 and int(m) == C.DAY_LEN:
+        return "24:00"
     c = (int(m) + C.DAY_START) % C.DAY_LEN
     return f"{c // 60:02d}:{c % 60:02d}"
 
 
 def from_clock(t: str) -> int:
     h, m = map(int, t.split(":"))
+    if h * 60 + m == C.DAY_LEN:
+        return C.DAY_LEN if C.DAY_START == 0 else -1
     return (h * 60 + m - C.DAY_START) % C.DAY_LEN
 
 
@@ -62,7 +66,7 @@ def round_time(m: int, step: int = C.TIME_ROUND) -> int:
 
 def json_schema(batch: int | None = None) -> dict:
     """JSON schema for guided decoding. ``batch`` wraps it in {"schedules": [...]} of that length."""
-    time = {"type": "string", "pattern": r"^([01][0-9]|2[0-3]):[0-5][05]$"}
+    time = {"type": "string", "pattern": r"^(([01][0-9]|2[0-3]):[0-5][05]|24:00)$"}
     episode = {"type": "object", "properties": {"act": {"type": "string", "enum": C.ACTS}, "start": time,
                                                  "end": time},
                "required": ["act", "start", "end"], "additionalProperties": False}
@@ -90,7 +94,7 @@ def _extract_json(text: str):
 
 
 def validate_episodes(eps) -> tuple[list[tuple[str, int, int]] | None, str]:
-    """Check one schedule's episode list. Returns (episodes in minutes from 04:00, reason)."""
+    """Check one schedule's episode list. Returns (episodes in minutes from DAY_START, reason)."""
     if not isinstance(eps, list) or not eps:
         return None, "empty"
     out = []
@@ -107,14 +111,14 @@ def validate_episodes(eps) -> tuple[list[tuple[str, int, int]] | None, str]:
             t = C.DAY_LEN
         out.append((e["act"], s, t))
     if out[0][1] != 0:
-        return None, "not_start_0400"
+        return None, "not_day_start"
     for i in range(1, len(out)):
         if out[i][1] != out[i - 1][2]:
             return None, "not_contiguous"
     if any(t <= s for _, s, t in out):
         return None, "non_positive_duration"
     if out[-1][2] != C.DAY_LEN:
-        return None, "not_end_0400"
+        return None, "not_day_end"
     if out[0][0] != "home":
         return None, "not_home_start"
     if out[-1][0] != "home":
